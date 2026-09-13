@@ -1,8 +1,8 @@
 # Phantasy Star Online Model, Stage, Texture & Animation Format Specification
 
 This document is a standalone, byte-accurate specification for the model, stage,
-texture, and animation formats used by Phantasy Star Online (PSO) across three of
-its platform releases: **Dreamcast (DC)**, **PC / Blue Burst (BB)**, and
+texture, and animation formats used by Phantasy Star Online (PSO) across its
+three platform releases: **Dreamcast (DC)**, **PC / Blue Burst (BB)**, and
 **GameCube / Episode I & II & III (GC)**. It is intended to allow an independent
 programmer to write a parser or importer for any of these formats without
 access to the PSO Ultimate Importer's Python code.
@@ -1316,15 +1316,17 @@ i32 frame
 f32 x, f32 y, f32 z
 ```
 
-**Euler channel** — variable per-keyframe size, auto-detected per-track as
-either **compact (8 bytes)** or **wide (16 bytes)**:
+**Euler channel** — keyframe size decided per track: **compact (8 bytes)** or
+**wide (16 bytes)**:
 ```
-detection: read the first keyframe's frame field as an unsigned 16-bit value;
-if that value is >= frame_count, this track cannot be compact-encoded → wide.
-Otherwise, tentatively assume compact and verify by reading up to the first
-8 keyframes' frame fields (each as u16, at stride 8 bytes) and confirming
-they are monotonically non-decreasing; if any decrease is found, fall back
-to wide encoding for the WHOLE track.
+detection, per track:
+  1. 2+ keys: read the first min(count, 8) frame fields as u16 at an 8-byte
+     stride. Compact if they strictly increase, the first is < frame_count and
+     all are <= frame_count. Otherwise wide.
+  2. 1 key, and the next channel's data (or the per-bone table, or end of
+     file) begins exactly 8 bytes later: compact.
+  3. Otherwise: the size most tracks of this motion received; if no track was
+     decided, apply rule 1 to the single key.
 
 compact (8 bytes/keyframe):
     u16 frame
@@ -1333,6 +1335,17 @@ wide (16 bytes/keyframe):
     i32 frame
     i32 rx, i32 ry, i32 rz     (each BAMS-style: * 2*PI/65536 → radians)
 ```
+
+**Pitfalls:**
+- A *non-decreasing* frame test is not enough. In big-endian files the first
+  u16 of a wide key is the high half of the i32 frame — 0 for any frame below
+  65536 — so a wide track reads as frames `0, 0, 0, …` and passes. The earlier
+  non-decreasing check misdecoded 40 of 3,651 euler tracks in the `.njm`
+  samples (e.g. `n_map_10s.njm`: frames `[0,0,0,0]` instead of
+  `[0,599,1199,1799]`) and about 3,000 tracks in `PlyMotionData.rel`.
+- Don't size a multi-key track from the byte gap to the next data: tracks
+  can be followed by alignment padding, so a single 8-byte key may sit in a
+  16-byte gap.
 
 **Quaternion channel** — 20 bytes/keyframe:
 ```
@@ -1392,6 +1405,41 @@ part for any independent implementation targeting a different engine):
    target timeline (matching a 1-based frame convention), and each channel's
    interpolation mode is set uniformly according to the header's `interp`
    value (Linear or Bezier/Spline) for every keyframe point on every curve.
+
+### 6.6 REL motion libraries (GC Episode III `PlyMotionData.rel`, `PlyEndingMotionData.rel`)
+
+Many motions packed into one REL container (data, relocation table, 16-byte
+footer — see §7.5). All pointers are absolute file offsets; samples are big-endian.
+
+```
+footer (last 16 bytes)  u32 slot
+slot                    u32 table_ofs
+table_ofs .. slot       motion entries, 8 bytes each:
+                          u32 unused         (0 in every sample)
+                          u32 motion_ofs
+motion_ofs              u32 mdata_ofs        per-bone channel table
+                        u32 frame_count
+                        u16 type             channel bits as §6.2 (samples: 0x0003 = position + euler)
+                        u16 inp_fn           samples: 0x0002; bit 0x0040 = spline interpolation
+mdata_ofs               per-bone table, struct-of-arrays layout as §6.3,
+                        but channel offsets are absolute file offsets
+```
+
+- The per-bone table ends exactly at `motion_ofs`, so
+  `bone_count = (motion_ofs - mdata_ofs) / (channels × 8)`. Every sample motion
+  has 64 bones — the Episode III NPC/player skeleton (§7.5).
+- Keyframes use the encodings in §6.4. `PlyEndingMotionData.rel` uses the
+  compact 8-byte euler form.
+- `PlyMotionData.rel` holds 340 motions (4–80 frames), `PlyEndingMotionData.rel`
+  24 (2 frames each), `PlyMotionNpcTown.rel` 4. Only bone 0 has position keys
+  (root motion). `PlyMotionData.rel` uses 16-byte euler keys;
+  `PlyEndingMotionData.rel` uses 8-byte keys.
+- **Camera REL files share this table shape** (`cam_*.rel`, `Bo??OpCam/EnCam.rel`,
+  `CommonCam.rel`), but their motions have `type = 0x01C1` with 4 elements.
+  Accept a motion as skeletal only if `type` has no bits outside
+  `0x2007` (position, euler, scale, quaternion). In the camera files the first
+  word of each entry may also be non-zero.
+- No motion names are stored; the importer names actions `<file stem>_<index>`.
 
 ---
 
@@ -1752,6 +1800,79 @@ findable in the codebase:
   cannot be documented byte-accurately from it. What IS confirmed from this
   codebase is the exact detection trigger (the `"fmt2"` footer-pointed ASCII
   marker) that routes a file into the GC parsing path in the first place.
+
+### 7.5 Pointer-rooted model `.rel` (GC Episode III `npc_*_data.rel`)
+
+**Overview:** not a stage. These files hold a single rigged character model:
+a bare NJ bone tree (§2.3) and NJD chunk meshes (§2.4) with the outer
+`NJTL`/`NJCM` chunk wrappers removed, placed in PSO's generic REL container.
+All samples are big-endian (GameCube). Pointers are **absolute file offsets**
+(no serialization base, no POF0 needed). No animation data is embedded.
+Handled by `NinjaRelModelImporter` via the Actor Model importer.
+
+**Layout** (offsets from `npc_a00_data.rel`, 0x75A0 bytes):
+
+```
+0x0000  texture filename strings, NUL-terminated, 4-byte aligned ("nxtAb_01z_w_huku1", ...)
+0x00B0  texture entries, 12 bytes each:  u32 name_ofs, u32 0, u32 0     (count entries)
+0x011C  texture list header:             u32 list_ofs (=0xB0), u32 count (=9)
+0x0124  NJ bone nodes (52 bytes each, §2.3) and NJD vertex/poly chunk data (§2.4)
+ ...
+0x742C  root bone node
+0x7460  root pointer slot:  u32 root_ofs (=0x742C), followed by zero padding
+0x7480  relocation table:   count × u16; each value × 4 = delta to next pointer location
+0x7580  relocation header:  u32 table_ofs (=0x7480), u32 count (=121), u32 1, u32 0
+0x7590  footer (last 16 bytes):  u32 root_slot_ofs (=0x7460), 12 bytes zero
+```
+
+**Reading:**
+1. `slot = u32 at (file_size - 16)`. The slot starts a zero-terminated list of
+   pointers. Each is either a **root bone node** or, at most once, a **texture
+   list header**. NPC files list one root (`[root, 0]`); `technic.rel` lists a
+   texture list and three roots (`[0x161C, 0x2DC, 0x3DC, 0x15C4, 0]`).
+2. Read each root's bone tree exactly as NJ (§2.3/§2.4), in the file's byte
+   order (GC chunk-header disambiguation §2.4 applies when big-endian). Each
+   root is a separate model; all of them index the same texture list.
+3. **If the slot lists no texture list, its header is not referenced by any
+   pointer reachable from the roots** (NPC files). Locate it structurally: scan 4-byte-aligned offsets `o` before the
+   root for `(list_ofs, count)` where `1 <= count <= 256`,
+   `list_ofs + count*12 == o` (entries end exactly where the header begins), and
+   every entry's `name_ofs` points below `list_ofs` at a NUL-terminated ASCII
+   string. The relocation table lists every entry's `name_ofs` slot, which can
+   be used to confirm the match. Chunk `TID` texture indices (§2.4) index this
+   list directly.
+
+**Detection** (`rel_model_info`), tried in big-endian then little-endian:
+- file size ≥ 0x40 and 4-byte aligned;
+- `slot` is 4-byte aligned and lies before the relocation table;
+- every non-zero pointer in the slot list (up to the relocation table) is a
+  plausible bone node or a valid texture-list header, and at least one is a node.
+  A node is plausible when it is 4-byte aligned and in bounds, `flags <= 0x3FFF`,
+  `mesh_ofs`/`child_ofs`/`sibling_ofs` are 0 or aligned in-bounds offsets, and
+  each scale component has `0.01 <= |s| <= 100`;
+- relocation header at `size - 0x20` is consistent: `slot < table_ofs < size - 0x20`,
+  `count > 0`, `table_ofs + count*2 <= size - 0x20`.
+
+Stage `n.rel` files fail this test (their footer points at a section table,
+e.g. a `fmt2` word, not at a pointer to a bone node).
+
+**Pitfall — sub-trees look like extra models.** A whole-file scan for bone nodes
+that nothing references as a child/sibling finds several extra "roots" in every
+NPC file (head, hands, arm pieces). They are ordinary sub-trees of the 64-bone
+body: their parent bone has `mesh_ofs = 0` and `child_ofs = 0` and links onward
+only through `sibling_ofs`, so a scan that ignores mesh-less, childless nodes
+misses the reference. Every mesh in the NPC files is reachable from the root.
+
+**Texture lists in `technic.rel`:** besides the list named by the slot, the file
+contains two more NJTL-style lists (`0x31C`, `0x428`) that no pointer or
+relocation entry references; the slot's list is the one the models use.
+
+**Textures:** supplied by a separate GVM whose filename does not follow the
+model's name (`npc_a00_data.rel` → `n_A00_w_body.GVM`,
+`npc_b00_data.rel` → `n_B00_body.GVM`, `npc_d01_data.rel` → `n_D01_e_body.GVM`).
+The GVM's texture names equal the model's texture list, in the same order.
+Auto-discovery therefore reads only the name tables of every `.gvm`/`.pvm` in
+the folder and picks the archive containing the most of the model's names (§10.1).
 
 ---
 
@@ -2181,6 +2302,10 @@ if file length >= 20:
        data[table_ofs : table_ofs+4] == b'fmt2':
         return 'GC'
 
+# 2d. Pointer-rooted model .rel (§7.5), e.g. GC Episode III npc_*_data.rel
+if rel_model_info(data) succeeds:
+    return 'GC' if it matched big-endian else 'DC'
+
 # 3. Default fallback
 return 'BB'
 ```
@@ -2210,6 +2335,9 @@ strategies, roughly ordered from "most specific / most likely correct" to
 
 1. **User-specified path** (`xvm_filepath` property, if non-empty) — resolved
    relative to the model file's directory. Always wins if provided.
+1a. **Model `.rel` name matching** (§7.5 files only) — read the name table of
+   every `.gvm`/`.pvm` in the directory without decoding pixels, and choose the
+   archive sharing the most texture names with the model's texture list.
 2. **Compound-extension sidecar** (`find_compound_tex_path`, §1.7) — e.g.
    `model.nj.xvm` beside `model.nj`. Tried next.
 3. **Name-based / directory-fallback search** (`find_tex_archive`, §1.6) —
