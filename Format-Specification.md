@@ -1366,15 +1366,15 @@ Once decoded, `parse_njm`'s output (`frame_count`, `interp`, `channels`,
 (the general technique, without Blender-API-specific details, is the useful
 part for any independent implementation targeting a different engine):
 
-1. **Bone matching by name similarity**: the target armature is chosen from
-   all previously-imported armatures by computing, for each candidate
-   armature, `score = 2 * longest_common_substring(action_filename,
-   armature_name_stem) + (1 if armature_bone_count == element_count else 0)`
-   (case-insensitive substring match), and picking the highest-scoring
-   armature. This heuristic — rather than an explicit filename convention —
-   is what lets an animation file named anything resembling the model's name
-   bind to the correct skeleton, with bone-count equality as a tiebreaker
-   nudge.
+1. **Armature matching**: the target armature is chosen from all
+   previously-imported armatures by
+   `score = longest_common_substring(action_filename, armature_name_stem)
+   + (1000 if armature_bone_count == element_count else 0)`
+   (case-insensitive), highest score wins. Bone count must dominate: in
+   `bm_ene_re4_sorcerer.bml` the action `wait_re4_b_body` shares a longer
+   substring with the 3-bone prop `re4_b_bit` than with the 55-bone
+   `re4_b_sorcer_body`, so a name-first score bound every body animation to
+   the prop. Name similarity only breaks ties between same-sized skeletons.
 2. **Rest-pose delta encoding**: each bone's NJM keyframes store **absolute**
    local transforms (not deltas from a rest pose), matching the same
    local-transform semantics as the bone's own NJ/XJ/GJ node record (position
@@ -1398,9 +1398,19 @@ part for any independent implementation targeting a different engine):
      `rz = atan2(R_pose[1][0]/cos(ry), R_pose[0][0]/cos(ry))`; in the
      gimbal-lock case (`cos(ry) ~ 0`), fall back to `rx = 0`,
      `rz = atan2(-R_pose[0][1], R_pose[1][1])`).
-   - **Quaternion** and **scale** channels are written through directly with
-     no rest-pose delta transform applied (quaternions are absolute pose
-     values as-is; scale keyframes are similarly used directly).
+   - For **quaternion** keyframes: build `R_njm` from the `(w, x, y, z)`
+     quaternion (standard column-vector formula; the on-disk order really is
+     W first — reading it as X,Y,Z,W or conjugating it puts idle poses
+     60–160° from rest instead of a few degrees), then apply exactly the
+     euler procedure above: `R_pose = R_rest_transpose * R_njm`, extract a
+     Rz·Ry·Rx euler triple, and write it as **euler** rotation keys.
+     Writing `rotation_quaternion` keys is a silent failure: the pose bones
+     are in ZYX euler mode, and Blender ignores quaternion keys on
+     euler-mode bones — the keys show in the Dope Sheet and the pose bone's
+     quaternion property updates, but no bone moves. All Blue Burst Lappy
+     animations (`bm_ene_lappy_*.bml`) are quaternion-only, so this made
+     them appear completely broken.
+   - **Scale** keyframes are written through directly.
 3. Every keyframe's frame number is offset by `+1` when written to the
    target timeline (matching a 1-based frame convention), and each channel's
    interpolation mode is set uniformly according to the header's `interp`
